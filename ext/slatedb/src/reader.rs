@@ -31,10 +31,7 @@ impl Reader {
     /// * `checkpoint_id` - Optional checkpoint UUID to read at. When set, the reader
     ///   is pinned to that checkpoint ([`DbReaderMode::Checkpoint`]).
     /// * `kwargs` - Additional options (manifest_poll_interval, checkpoint_lifetime,
-    ///   max_memtable_bytes, skip_wal_replay, cache_root, max_open_file_handles,
-    ///   follow_latest).
-    ///   The local disk cache (and therefore `max_open_file_handles`) is only active
-    ///   when `cache_root` is set.
+    ///   max_memtable_bytes, skip_wal_replay, follow_latest).
     ///
     ///   When neither `checkpoint_id` nor `follow_latest` is given the reader defaults
     ///   to [`DbReaderMode::ManagedCheckpoint`], creating and periodically refreshing
@@ -55,8 +52,6 @@ impl Reader {
             .map(std::time::Duration::from_millis);
         let max_memtable_bytes = get_optional::<u64>(&kwargs, "max_memtable_bytes")?;
         let skip_wal_replay = get_optional::<bool>(&kwargs, "skip_wal_replay")?;
-        let max_open_file_handles = get_optional::<usize>(&kwargs, "max_open_file_handles")?;
-        let cache_root = get_optional::<String>(&kwargs, "cache_root")?;
         let follow_latest = get_optional::<bool>(&kwargs, "follow_latest")?.unwrap_or(false);
         let merge_operator = parse_merge_operator(&kwargs)?;
 
@@ -97,16 +92,6 @@ impl Reader {
             }
             if let Some(skip_replay) = skip_wal_replay {
                 options.skip_wal_replay = skip_replay;
-            }
-            #[allow(deprecated)]
-            {
-                if let Some(ref root) = cache_root {
-                    options.object_store_cache_options.root_folder =
-                        Some(std::path::PathBuf::from(root));
-                }
-                if let Some(max_handles) = max_open_file_handles {
-                    options.object_store_cache_options.max_open_file_handles = max_handles;
-                }
             }
             let mut builder = DbReader::builder(path, object_store)
                 .with_reader_mode(mode)
@@ -272,8 +257,7 @@ impl Reader {
             return Err(invalid_argument_error("prefix cannot be empty"));
         }
 
-        let iter =
-            block_on_result(async { self.inner.scan_prefix(prefix.as_bytes(), ..).await })?;
+        let iter = block_on_result(async { self.inner.scan_prefix(prefix.as_bytes(), ..).await })?;
 
         Ok(Iterator::new(iter))
     }
@@ -341,6 +325,11 @@ impl Reader {
         Ok(Iterator::new(iter))
     }
 
+    pub fn refresh(&self) -> Result<(), Error> {
+        block_on_result(async { self.inner.refresh().await })?;
+        Ok(())
+    }
+
     /// Close the reader.
     pub fn close(&self) -> Result<(), Error> {
         block_on_result(async { self.inner.close().await })?;
@@ -366,6 +355,7 @@ pub fn define_reader_class(ruby: &Ruby, module: &magnus::RModule) -> Result<(), 
         "_scan_prefix_with_options",
         method!(Reader::scan_prefix_with_options, 2),
     )?;
+    class.define_method("refresh", method!(Reader::refresh, 0))?;
     class.define_method("close", method!(Reader::close, 0))?;
 
     Ok(())

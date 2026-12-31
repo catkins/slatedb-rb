@@ -24,15 +24,24 @@ impl Admin {
     /// # Arguments
     /// * `path` - The path identifier for the database
     /// * `url` - Optional object store URL
-    pub fn new(path: String, url: Option<String>) -> Result<Self, Error> {
+    pub fn new(
+        path: String,
+        url: Option<String>,
+        object_store_max_retries: Option<u32>,
+    ) -> Result<Self, Error> {
         let object_store: Arc<dyn slatedb::object_store::ObjectStore> = if let Some(ref url) = url {
             block_on_result(async { resolve_object_store(url) })?
         } else {
             Arc::new(slatedb::object_store::memory::InMemory::new())
         };
 
-        let admin = AdminBuilder::new(path, object_store).build();
-        Ok(Self { inner: admin })
+        let mut builder = AdminBuilder::new(path, object_store);
+        if let Some(max_retries) = object_store_max_retries {
+            builder = builder.with_object_store_max_retries(max_retries);
+        }
+        Ok(Self {
+            inner: builder.build(),
+        })
     }
 
     /// Read the latest or a specific manifest as a JSON string.
@@ -73,10 +82,11 @@ impl Admin {
             (None, None) => 0..u64::MAX,
         };
 
-        let manifests = block_on(async { self.inner.list_manifests(range).await }).map_err(|e| {
-            let ruby = Ruby::get().expect("Ruby runtime not available");
-            Error::new(ruby.exception_runtime_error(), format!("{}", e))
-        })?;
+        let manifests =
+            block_on(async { self.inner.list_manifests(range).await }).map_err(|e| {
+                let ruby = Ruby::get().expect("Ruby runtime not available");
+                Error::new(ruby.exception_runtime_error(), format!("{}", e))
+            })?;
 
         serde_json::to_string(&manifests).map_err(|e| {
             let ruby = Ruby::get().expect("Ruby runtime not available");
@@ -292,7 +302,7 @@ pub fn define_admin_class(ruby: &Ruby, module: &magnus::RModule) -> Result<(), E
     let class = module.define_class("Admin", ruby.class_object())?;
 
     // Class methods
-    class.define_singleton_method("_new", function!(Admin::new, 2))?;
+    class.define_singleton_method("_new", function!(Admin::new, 3))?;
 
     // Instance methods
     class.define_method("_read_manifest", method!(Admin::read_manifest, 1))?;

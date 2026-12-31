@@ -30,10 +30,51 @@ gem install slatedb
 
 Precompiled native gems are published for common Linux and Darwin platforms. Building from source still requires a Rust toolchain.
 
+## Upgrading to SlateDB 0.19.0
+
+This update moves the Rust engine from 0.18.1 to 0.19.0.
+
+- `Reader#refresh` waits until the reader includes writes durable when the call
+  starts. It supports managed-checkpoint and `follow_latest` readers. It releases
+  the Ruby GVL during I/O and returns `nil`. Pinned checkpoints reject refresh
+  with `SlateDb::InvalidArgumentError`; closed readers raise `SlateDb::ClosedError`.
+- `Admin.new` accepts `object_store_max_retries:`. The default, `nil`, keeps
+  retrying transient errors indefinitely. Zero disables wrapper retries; positive
+  integers set a retry limit. HTTP client retries remain separate.
+- **Breaking:** `Reader.open` no longer accepts `cache_root:` or
+  `max_open_file_handles:`. Upstream removed `CachedObjectStore` and
+  `ObjectStoreCacheOptions`. Remove these keywords to use the default in-memory
+  block cache. Calls with the old keywords raise `ArgumentError`.
+  The separate mirror and hybrid disk-cache APIs are not exposed by this gem.
+
+**Check stored data before upgrading.** SlateDB supports data from the three
+previous minor releases: 0.19 supports 0.16 through 0.18. A database last opened
+with 0.18 can still contain older SSTs, including files held by checkpoints and
+clones. Rewrite older data on a supported intermediate release before upgrading.
+Follow the upstream [storage compatibility guide](https://slatedb.io/docs/operations/compatibility/).
+Adjacent releases support rolling upgrades and rollbacks, subject to enabled
+storage features such as SST alignment and compression.
+
+Other upstream API changes are not exposed as new Ruby methods:
+
+- `EpochClaim` and `DbBuilder::with_epoch_claim` support conditional or externally
+  assigned writer epochs. Ruby keeps the default incrementing epoch claim.
+- `WalRows::writer_epoch` reports the writer epoch for native WAL batches.
+- `DbCache` uses unified `get`/`insert`/`fetch` methods with `CacheKind`,
+  `CachedKey`, and `CachedEntry`. Custom Rust caches need to adapt to this API.
+- Mirror APIs support clones and recover from failed local I/O. UniFFI adds
+  per-store credentials, batch puts, and write results. This gem uses Magnus,
+  not UniFFI, so those binding changes do not add Ruby APIs.
+
+Upstream also fixes WAL replay handoffs, iterator seeks, path double-encoding,
+and stale compaction workers. WAL flushes can share files, and SST seeks and
+range reads do less work. See the [0.19.0 release notes](https://github.com/slatedb/slatedb/releases/tag/v0.19.0)
+and [full changelog](https://github.com/slatedb/slatedb/compare/v0.18.1...v0.19.0).
+
 ## Upgrading to SlateDB 0.18.1
 
-This update moves the Rust engine from 0.17.0 to 0.18.1. Existing database files
-remain readable. New Ruby options keep the existing defaults unless enabled.
+This update moved the Rust engine from 0.17.0 to 0.18.1. See the storage support
+window above when upgrading older databases. New options preserve their defaults.
 
 - Two-phase checkpoints: `begin_checkpoint` returns a handle with `id` and `wait`.
   Both checkpoint methods accept `scope: :all` to capture pending writes, or
@@ -52,9 +93,8 @@ remain readable. New Ruby options keep the existing defaults unless enabled.
   unresolved custom merge operands need an application-specific migration before
   upgrading. Do not reopen them with `:concat` unless concatenation was their
   intended merge rule.
-- Reader disk-cache keywords remain supported, but upstream deprecated the
-  underlying `CachedObjectStore` in 0.18.1. The new mirror and Rust trait-based
-  extension APIs are not exposed by this gem yet.
+- Upstream deprecated `CachedObjectStore` in 0.18.1 and removed it in 0.19.0.
+  See the disk-cache keyword removal above before upgrading from 0.18.1.
 
 Upstream also fixes clone-compaction retention/data-loss cases, writer ownership
 validation after WAL replay, write stalls, upload retry/concurrency behavior, and
@@ -622,13 +662,9 @@ SlateDb::Reader.open("/tmp/mydb",
   reader.get("key")
 end
 
-# Enable the reader's on-disk cache and cap its open file handles
-# (max_open_file_handles, added in SlateDB 0.13.0, only takes effect when
-# cache_root is set, since that is what enables the cached object store).
-SlateDb::Reader.open("/tmp/mydb",
-                     url: "s3://bucket/path",
-                     cache_root: "/var/cache/slatedb",
-                     max_open_file_handles: 256) do |reader|
+# Explicitly catch up with durable writes without waiting for the next poll.
+SlateDb::Reader.open("/tmp/mydb", url: "s3://bucket/path") do |reader|
+  reader.refresh
   reader.get("key")
 end
 ```
@@ -637,9 +673,15 @@ When the writer uses `merge_operator: :concat`, pass the same operator to
 `Reader.open` so WAL replay and reads apply the correct merge rule. Unknown
 operator names now raise `SlateDb::InvalidArgumentError` instead of being ignored.
 
-The `cache_root` and `max_open_file_handles` keywords still work, but SlateDB
-0.18.1 deprecates this legacy disk cache in favor of its separate mirror crate or
-tiered block cache. Those replacement APIs are not yet exposed here.
+`refresh` makes one attempt. A failed refresh leaves the reader open at its
+last state, and background polls continue. If WAL garbage collection races with
+refresh but a newer manifest covers the writes, it raises
+`SlateDb::UnavailableError`; call `refresh` again. It raises `SlateDb::DataError`
+if a missing WAL file has no replacement. Opening a reader replays WAL data on
+a best-effort basis; call `refresh` after opening when you need all durable writes.
+
+Reader disk-cache keywords were removed in 0.19.0. The default in-memory block
+cache and read-level `cache_blocks:` option remain available.
 
 ### Admin Operations
 
@@ -647,6 +689,10 @@ Administrative operations for database management:
 
 ```ruby
 admin = SlateDb::Admin.new("/tmp/mydb", url: "s3://bucket/path")
+
+# Limit wrapper retries for transient storage errors (SlateDB >= 0.19.0).
+admin = SlateDb::Admin.new("/tmp/mydb", url: "s3://bucket/path",
+                          object_store_max_retries: 3)
 
 # Manifests
 json = admin.read_manifest           # Latest manifest as JSON
@@ -679,6 +725,11 @@ SlateDB database (no manifest and no in-progress deletion marker) is refused, so
 a mistyped path cannot wipe an unrelated directory. For a cloned database, any
 checkpoints it pinned in parent databases are stripped before its own objects
 are removed.
+
+`object_store_max_retries` accepts integers from 0 through 4,294,967,295.
+It limits retries for direct admin storage operations, such as manifest and
+checkpoint requests. It does not change `run_gc` retry settings, set a total
+timeout, or change the storage client's HTTP retries.
 
 ### Flushing
 
