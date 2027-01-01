@@ -19,6 +19,8 @@ module SlateDb
       # @param checkpoint_lifetime [Integer, nil] Checkpoint lifetime in milliseconds
       # @param max_memtable_bytes [Integer, nil] Maximum memtable size in bytes
       # @param merge_operator [Symbol, String, nil] Optional merge operator ("string_concat" or "concat")
+      # @param cache [HybridCache, nil] Shared block cache. Close it after all users.
+      # @param mirror [ObjectStoreMirror, nil] Shared local SST mirror. Replaces url.
       # @yield [reader] If a block is given, yields the reader and ensures it's closed
       # @return [Reader] The opened reader (or block result if block given)
       #
@@ -40,7 +42,7 @@ module SlateDb
       #
       def open(path, url: nil, checkpoint_id: nil, follow_latest: nil,
                manifest_poll_interval: nil, checkpoint_lifetime: nil,
-               max_memtable_bytes: nil, merge_operator: nil)
+               max_memtable_bytes: nil, merge_operator: nil, cache: nil, mirror: nil)
         unless merge_operator.nil? || merge_operator.is_a?(Symbol) || merge_operator.is_a?(String)
           raise ArgumentError, "merge_operator must be :string_concat or :concat; Ruby callbacks are not supported"
         end
@@ -50,7 +52,9 @@ module SlateDb
           manifest_poll_interval: manifest_poll_interval,
           checkpoint_lifetime: checkpoint_lifetime,
           max_memtable_bytes: max_memtable_bytes,
-          merge_operator: merge_operator&.to_s
+          merge_operator: merge_operator&.to_s,
+          cache: cache,
+          mirror: mirror
         }.compact
 
         reader = _open(path, url, checkpoint_id, opts)

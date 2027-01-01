@@ -37,6 +37,42 @@ RSpec.describe SlateDb::Database do
       expect(result).to eq("result")
     end
 
+    it "claims expected and assigned writer epochs and fences only on successful claims" do
+      url = "file://#{tmpdir}"
+      SlateDb::Database.open("db", url: url, expected_writer_epoch: 0) do |first|
+        expect(first.writer_epoch).to eq(1)
+        [{ expected_writer_epoch: 0 }, { writer_epoch: 1 }].each do |claim|
+          expect { SlateDb::Database.open("db", url: url, **claim) }.to raise_error(SlateDb::ClosedError)
+        end
+        first.put("before", "preserved")
+
+        SlateDb::Database.open("db", url: url, writer_epoch: 7) do |second|
+          expect(second.writer_epoch).to eq(7)
+          expect(second.get("before")).to eq("preserved")
+          expect { first.put("fenced", "must-not-persist") }.to raise_error(SlateDb::ClosedError)
+          second.put("after", "new-owner")
+        end
+      end
+
+      SlateDb::Database.open("db", url: url, expected_writer_epoch: 7) do |db|
+        expect(db.writer_epoch).to eq(8)
+        expect(db.scan("a").to_a).to eq([%w[after new-owner], %w[before preserved]])
+      end
+      SlateDb::Database.open("db", url: url) { |db| expect(db.writer_epoch).to eq(9) }
+    end
+
+    it "rejects incompatible or unsafe writer epoch claims before opening" do
+      [
+        { expected_writer_epoch: 0, writer_epoch: 1 },
+        { expected_writer_epoch: (2**64) - 2 },
+        { expected_writer_epoch: (2**64) - 1 },
+        { writer_epoch: 0 },
+        { writer_epoch: (2**64) - 1 }
+      ].each do |claim|
+        expect { SlateDb::Database.open(tmpdir, **claim) }.to raise_error(SlateDb::InvalidArgumentError)
+      end
+    end
+
     it "accepts compaction controls alongside a merge operator" do
       SlateDb::Database.open(tmpdir, merge_operator: :concat,
                                      compactor_checkpoint_lifetime: 120_000,

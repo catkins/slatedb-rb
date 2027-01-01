@@ -21,6 +21,12 @@ module SlateDb
       #   compaction output before completion (experimental, disabled by default).
       # @param sst_block_alignment [Boolean, nil] Align SST data blocks to 4 KiB
       #   boundaries (disabled by default; incompatible with compression).
+      # @param expected_writer_epoch [Integer, nil] Claim current epoch plus one,
+      #   only if the stored epoch equals this value.
+      # @param writer_epoch [Integer, nil] Claim an externally assigned epoch.
+      #   Must exceed the stored epoch. Cannot be combined with expected_writer_epoch.
+      # @param cache [HybridCache, nil] Shared block cache. Close it after all users.
+      # @param mirror [ObjectStoreMirror, nil] Shared local SST mirror. Replaces url.
       # @yield [db] If a block is given, yields the database and ensures it's closed
       # @return [Database] The opened database (or block result if block given)
       #
@@ -39,12 +45,17 @@ module SlateDb
       #
       def open(path, url: nil, merge_operator: nil,
                compactor_checkpoint_lifetime: nil, sorted_run_consolidation_threshold: nil,
-               experimental_incremental_compaction: nil, sst_block_alignment: nil)
+               experimental_incremental_compaction: nil, sst_block_alignment: nil,
+               expected_writer_epoch: nil, writer_epoch: nil, cache: nil, mirror: nil)
         opts = {
           compactor_checkpoint_lifetime: compactor_checkpoint_lifetime,
           sorted_run_consolidation_threshold: sorted_run_consolidation_threshold,
           experimental_incremental_compaction: experimental_incremental_compaction,
-          sst_block_alignment: sst_block_alignment
+          sst_block_alignment: sst_block_alignment,
+          expected_writer_epoch: expected_writer_epoch,
+          writer_epoch: writer_epoch,
+          cache: cache,
+          mirror: mirror
         }.compact
 
         unless merge_operator.nil? || merge_operator.is_a?(Symbol) || merge_operator.is_a?(String)
@@ -54,19 +65,16 @@ module SlateDb
         opts[:merge_operator] = merge_operator.to_s if merge_operator
 
         db = _open(path, url, opts)
+        return db unless block_given?
 
-        if block_given?
+        begin
+          yield db
+        ensure
           begin
-            yield db
-          ensure
-            begin
-              db.close
-            rescue StandardError
-              nil
-            end
+            db.close
+          rescue StandardError
+            nil
           end
-        else
-          db
         end
       end
     end

@@ -7,11 +7,13 @@ use slatedb::DbReader;
 use slatedb::DbReaderMode;
 use slatedb::IterationOrder;
 
+use crate::cache::cache_from_kwargs;
 use crate::errors::invalid_argument_error;
 use crate::iterator::Iterator;
 use crate::merge_ops::parse_merge_operator;
+use crate::mirror::store_from_kwargs;
 use crate::runtime::block_on_result;
-use crate::utils::{get_optional, prefix_subrange_from_kwargs, resolve_object_store};
+use crate::utils::{get_optional, prefix_subrange_from_kwargs};
 
 /// Ruby wrapper for SlateDB Reader.
 ///
@@ -54,6 +56,8 @@ impl Reader {
         let skip_wal_replay = get_optional::<bool>(&kwargs, "skip_wal_replay")?;
         let follow_latest = get_optional::<bool>(&kwargs, "follow_latest")?.unwrap_or(false);
         let merge_operator = parse_merge_operator(&kwargs)?;
+        let cache = cache_from_kwargs(&kwargs)?;
+        let object_store = store_from_kwargs(url.as_deref(), &kwargs)?;
 
         // Resolve the reader mode from checkpoint_id / follow_latest.
         let mode = match checkpoint_id {
@@ -73,13 +77,6 @@ impl Reader {
         };
 
         let reader = block_on_result(async {
-            let object_store: Arc<dyn slatedb::object_store::ObjectStore> =
-                if let Some(ref url) = url {
-                    resolve_object_store(url)?
-                } else {
-                    Arc::new(slatedb::object_store::memory::InMemory::new())
-                };
-
             let mut options = DbReaderOptions::default();
             if let Some(interval) = manifest_poll_interval {
                 options.manifest_poll_interval = interval;
@@ -96,6 +93,9 @@ impl Reader {
             let mut builder = DbReader::builder(path, object_store)
                 .with_reader_mode(mode)
                 .with_options(options);
+            if let Some(cache) = cache {
+                builder = builder.with_db_cache(cache, 0);
+            }
             if let Some(operator) = merge_operator {
                 builder = builder.with_merge_operator(operator);
             }

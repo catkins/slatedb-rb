@@ -11,6 +11,8 @@ rescue LoadError
 end
 
 # Load Ruby class extensions
+require_relative "slatedb/hybrid_cache"
+require_relative "slatedb/object_store_mirror"
 require_relative "slatedb/database"
 require_relative "slatedb/iterator"
 require_relative "slatedb/write_batch"
