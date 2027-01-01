@@ -18,15 +18,9 @@ module SlateDb
       # @param manifest_poll_interval [Integer, nil] Poll interval in milliseconds
       # @param checkpoint_lifetime [Integer, nil] Checkpoint lifetime in milliseconds
       # @param max_memtable_bytes [Integer, nil] Maximum memtable size in bytes
-      # @param cache_root [String, nil] Root folder for the reader's local on-disk
-      #   object-store cache. Setting this enables the cached object store; when it is
-      #   not set the cache (and `max_open_file_handles`) has no effect.
-      #   This legacy cache is deprecated upstream in SlateDB 0.18.1.
-      # @param max_open_file_handles [Integer, nil] Maximum number of file handles to keep
-      #   open in the reader's file-handle cache. When the limit is reached, the least
-      #   recently used handle is closed (default: 1000). Only takes effect when
-      #   `cache_root` is set. (Requires SlateDB >= 0.13.0)
       # @param merge_operator [Symbol, String, nil] Optional merge operator ("string_concat" or "concat")
+      # @param cache [HybridCache, nil] Shared block cache. Close it after all users.
+      # @param mirror [ObjectStoreMirror, nil] Shared local SST mirror. Replaces url.
       # @yield [reader] If a block is given, yields the reader and ensures it's closed
       # @return [Reader] The opened reader (or block result if block given)
       #
@@ -46,15 +40,9 @@ module SlateDb
       # @example Follow the latest state without managing a checkpoint
       #   reader = SlateDb::Reader.open("/tmp/mydb", follow_latest: true)
       #
-      # @example Enable the on-disk cache and cap its open file handles
-      #   reader = SlateDb::Reader.open("/tmp/mydb",
-      #                                 cache_root: "/var/cache/slatedb",
-      #                                 max_open_file_handles: 256)
-      #
       def open(path, url: nil, checkpoint_id: nil, follow_latest: nil,
                manifest_poll_interval: nil, checkpoint_lifetime: nil,
-               max_memtable_bytes: nil, cache_root: nil, max_open_file_handles: nil,
-               merge_operator: nil)
+               max_memtable_bytes: nil, merge_operator: nil, cache: nil, mirror: nil)
         unless merge_operator.nil? || merge_operator.is_a?(Symbol) || merge_operator.is_a?(String)
           raise ArgumentError, "merge_operator must be :string_concat or :concat; Ruby callbacks are not supported"
         end
@@ -64,9 +52,9 @@ module SlateDb
           manifest_poll_interval: manifest_poll_interval,
           checkpoint_lifetime: checkpoint_lifetime,
           max_memtable_bytes: max_memtable_bytes,
-          cache_root: cache_root,
-          max_open_file_handles: max_open_file_handles,
-          merge_operator: merge_operator&.to_s
+          merge_operator: merge_operator&.to_s,
+          cache: cache,
+          mirror: mirror
         }.compact
 
         reader = _open(path, url, checkpoint_id, opts)

@@ -4,21 +4,22 @@ use std::sync::{Arc, Mutex};
 use magnus::prelude::*;
 use magnus::{function, method, Error, RHash, Ruby};
 use slatedb::config::{
-    CloseOptions, DurabilityLevel, FlushOptions, FlushType, MergeOptions, PutOptions, ReadOptions,
-    ScanOptions, Settings, Ttl, WriteOptions,
+    CloseOptions, DurabilityLevel, EpochClaim, FlushOptions, FlushType, MergeOptions, PutOptions,
+    ReadOptions, ScanOptions, Settings, Ttl, WriteOptions,
 };
-use slatedb::object_store::memory::InMemory;
 use slatedb::{Db, IsolationLevel, IterationOrder, KeyValue};
 
+use crate::cache::cache_from_kwargs;
 use crate::checkpoint::CheckpointHandle;
 use crate::errors::invalid_argument_error;
 use crate::iterator::Iterator;
 use crate::merge_ops::parse_merge_operator;
 use crate::metrics::Metrics;
+use crate::mirror::store_from_kwargs;
 use crate::runtime::block_on_result;
 use crate::snapshot::Snapshot;
 use crate::transaction::Transaction;
-use crate::utils::{get_optional, prefix_subrange_from_kwargs, resolve_object_store};
+use crate::utils::{get_optional, prefix_subrange_from_kwargs};
 use crate::write_batch::WriteBatch;
 
 /// Ruby wrapper for SlateDB database.
@@ -131,6 +132,30 @@ impl Database {
         let incremental_compaction =
             get_optional::<bool>(&kwargs, "experimental_incremental_compaction")?;
         let block_alignment = get_optional::<bool>(&kwargs, "sst_block_alignment")?;
+        let expected_epoch = get_optional::<u64>(&kwargs, "expected_writer_epoch")?;
+        let writer_epoch = get_optional::<u64>(&kwargs, "writer_epoch")?;
+        let epoch_claim = match (expected_epoch, writer_epoch) {
+            (Some(_), Some(_)) => {
+                return Err(invalid_argument_error(
+                    "expected_writer_epoch and writer_epoch are mutually exclusive",
+                ));
+            }
+            (Some(epoch), _) if epoch >= u64::MAX - 1 => {
+                return Err(invalid_argument_error(
+                    "writer epoch is outside the safe range",
+                ));
+            }
+            (_, Some(0 | u64::MAX)) => {
+                return Err(invalid_argument_error(
+                    "writer epoch is outside the safe range",
+                ));
+            }
+            (Some(epoch), None) => EpochClaim::ExpectCurrent(epoch),
+            (None, Some(epoch)) => EpochClaim::AssignIfGreater(epoch),
+            (None, None) => EpochClaim::Increment,
+        };
+        let cache = cache_from_kwargs(&kwargs)?;
+        let object_store = store_from_kwargs(url.as_deref(), &kwargs)?;
 
         let mut settings = Settings::default();
         if let Some(compactor) = settings.compactor_options.as_mut() {
@@ -149,14 +174,12 @@ impl Database {
         }
 
         let db = block_on_result(async {
-            let object_store: Arc<dyn slatedb::object_store::ObjectStore> =
-                if let Some(ref url_str) = url {
-                    resolve_object_store(url_str)?
-                } else {
-                    Arc::new(InMemory::new())
-                };
-
-            let mut builder = Db::builder(path, object_store).with_settings(settings);
+            let mut builder = Db::builder(path, object_store)
+                .with_settings(settings)
+                .with_epoch_claim(epoch_claim);
+            if let Some(cache) = cache {
+                builder = builder.with_db_cache(cache, 0);
+            }
             if let Some(aligned) = block_alignment {
                 builder = builder.with_sst_block_alignment(aligned);
             }
@@ -171,6 +194,10 @@ impl Database {
             inner: Arc::new(db),
             metrics: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn writer_epoch(&self) -> u64 {
+        self.inner.status().current_manifest.writer_epoch()
     }
 
     /// Get a value by key.
@@ -839,6 +866,7 @@ pub fn define_database_class(ruby: &Ruby, module: &magnus::RModule) -> Result<()
     class.define_singleton_method("_open", function!(Database::open, 3))?;
 
     // Instance methods - simple versions
+    class.define_method("writer_epoch", method!(Database::writer_epoch, 0))?;
     class.define_method("_get", method!(Database::get, 1))?;
     class.define_method("_get_with_options", method!(Database::get_with_options, 2))?;
     class.define_method("_get_key_value", method!(Database::get_key_value, 1))?;

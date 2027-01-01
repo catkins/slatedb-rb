@@ -33,8 +33,8 @@ Gem::Specification.new do |spec|
 
   spec.add_dependency "rb_sys", "~> 0.9.130"
 
-  spec.add_development_dependency "rake", "~> 13.4"
-  spec.add_development_dependency "rake-compiler", "~> 1.3"
-  spec.add_development_dependency "rspec", "~> 3.13"
-  spec.add_development_dependency "rubocop", "~> 1.92"
+  spec.add_development_dependency "rake", "~> 13.4", ">= 13.4.2"
+  spec.add_development_dependency "rake-compiler", "~> 1.3", ">= 1.3.4"
+  spec.add_development_dependency "rspec", "~> 3.13", ">= 3.13.2"
+  spec.add_development_dependency "rubocop", "~> 1.93"
 end

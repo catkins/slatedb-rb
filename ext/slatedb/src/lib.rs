@@ -17,12 +17,14 @@
 use magnus::{Error, Ruby};
 
 mod admin;
+mod cache;
 mod checkpoint;
 mod database;
 mod errors;
 mod iterator;
 mod merge_ops;
 mod metrics;
+mod mirror;
 mod reader;
 mod runtime;
 mod snapshot;
@@ -41,6 +43,8 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     errors::define_exceptions(ruby, &module)?;
 
     // Define core classes
+    cache::define_cache_class(ruby, &module)?;
+    mirror::define_mirror_class(ruby, &module)?;
     checkpoint::define_checkpoint_class(ruby, &module)?;
     database::define_database_class(ruby, &module)?;
     iterator::define_iterator_class(ruby, &module)?;

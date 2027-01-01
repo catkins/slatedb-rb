@@ -30,10 +30,70 @@ gem install slatedb
 
 Precompiled native gems are published for common Linux and Darwin platforms. Building from source still requires a Rust toolchain.
 
+## Upgrading to SlateDB 0.19.0
+
+This update moves the Rust engine from 0.18.1 to 0.19.0.
+
+- `Reader#refresh` waits until the reader includes writes durable when the call
+  starts. It supports managed-checkpoint and `follow_latest` readers. It releases
+  the Ruby GVL during I/O and returns `nil`. Pinned checkpoints reject refresh
+  with `SlateDb::InvalidArgumentError`; closed readers raise `SlateDb::ClosedError`.
+- `Admin.new` accepts `object_store_max_retries:`. The default, `nil`, keeps
+  retrying transient errors indefinitely. Zero disables wrapper retries; positive
+  integers set a retry limit. HTTP client retries remain separate.
+- `Database.open` and `Reader.open` accept `cache:` for a shared `HybridCache`,
+  and `mirror:` for an `ObjectStoreMirror` in place of `url:`. The two resources
+  can be used together. See [Local Disk Caches](#local-disk-caches) for ownership,
+  capacity, and migration rules.
+- `Database.open` accepts `expected_writer_epoch:` or `writer_epoch:` to select
+  an upstream `EpochClaim`. `Database#writer_epoch` reports the epoch in the
+  handle's current manifest. See [Writer Epochs](#writer-epochs).
+- **Breaking:** `Reader.open` no longer accepts `cache_root:` or
+  `max_open_file_handles:`. Upstream removed `CachedObjectStore` and
+  `ObjectStoreCacheOptions`. Calls with the old keywords raise `ArgumentError`.
+  Remove them to use the default in-memory cache, or create a new disk-cache
+  resource explicitly. Old cache directories cannot be reused by the new caches.
+
+**Check stored data before upgrading.** SlateDB supports data from the three
+previous minor releases: 0.19 supports 0.16 through 0.18. A database last opened
+with 0.18 can still contain older SSTs, including files held by checkpoints and
+clones. Rewrite older data on a supported intermediate release before upgrading.
+Follow the upstream [storage compatibility guide](https://slatedb.io/docs/operations/compatibility/).
+Adjacent releases support rolling upgrades and rollbacks, subject to enabled
+storage features such as SST alignment and compression.
+
+Other upstream API changes stay below the Ruby interface:
+
+- `WalRows::writer_epoch` reports the writer epoch to custom native WAL adapters.
+  Ruby has no custom WAL adapter API, so it has no WAL-batch object to expose this
+  on. `Database#writer_epoch` reports the database epoch, not a WAL batch's epoch.
+- `DbCache` uses unified `get`/`insert`/`fetch` methods with `CacheKind`,
+  `CachedKey`, and `CachedEntry`. `HybridCache` uses the new interface. Custom
+  Ruby cache and mirror-policy callbacks are not supported: the native engine
+  calls these from runtime threads without the Ruby GVL. The built-in mirror
+  policy covers the whole database; Ruby has no segment-extractor API.
+- Mirror clone support and recovery from failed local I/O come from the native
+  policy. Ruby has no clone-creation API. UniFFI's per-store credentials,
+  batch puts, and write handles change that binding, not Magnus. Ruby retains
+  environment-based credentials, `WriteBatch`, and `await_durable:` writes.
+
+Upstream also fixes WAL replay handoffs, iterator seeks, path double-encoding,
+and stale compaction workers. WAL flushes can share files, and SST seeks and
+range reads do less work. See the [0.19.0 release notes](https://github.com/slatedb/slatedb/releases/tag/v0.19.0)
+and [full changelog](https://github.com/slatedb/slatedb/compare/v0.18.1...v0.19.0).
+
+Other direct dependencies are also updated: Magnus 0.10.0, Tokio 1.55.1,
+bytes 1.12.2, serde_json 1.0.158, url 2.5.9, uuid 1.30.1, Rake 13.4.2,
+rake-compiler 1.3.4, RSpec 3.13.2, and RuboCop 1.93.0. rb-sys/rb_sys 0.9.130
+and once_cell 1.21.4 were already current. The new cache dependencies are
+slatedb-mirror 0.19.0 and Foyer 0.22.6. Upstream constraints retain diff-lcs 1.x
+(RSpec requires < 2), rake-compiler-dock 1.12.0 (rb_sys pins it), and
+generic-array 0.14.7 (crypto-common pins it); these are not direct dependencies.
+
 ## Upgrading to SlateDB 0.18.1
 
-This update moves the Rust engine from 0.17.0 to 0.18.1. Existing database files
-remain readable. New Ruby options keep the existing defaults unless enabled.
+This update moved the Rust engine from 0.17.0 to 0.18.1. See the storage support
+window above when upgrading older databases. New options preserve their defaults.
 
 - Two-phase checkpoints: `begin_checkpoint` returns a handle with `id` and `wait`.
   Both checkpoint methods accept `scope: :all` to capture pending writes, or
@@ -52,9 +112,8 @@ remain readable. New Ruby options keep the existing defaults unless enabled.
   unresolved custom merge operands need an application-specific migration before
   upgrading. Do not reopen them with `:concat` unless concatenation was their
   intended merge rule.
-- Reader disk-cache keywords remain supported, but upstream deprecated the
-  underlying `CachedObjectStore` in 0.18.1. The new mirror and Rust trait-based
-  extension APIs are not exposed by this gem yet.
+- Upstream deprecated `CachedObjectStore` in 0.18.1 and removed it in 0.19.0.
+  See the disk-cache keyword removal above before upgrading from 0.18.1.
 
 Upstream also fixes clone-compaction retention/data-loss cases, writer ownership
 validation after WAL replay, write stalls, upload retry/concurrency behavior, and
@@ -189,7 +248,124 @@ SlateDb::Database.open("mydb", url: "gs://bucket/path") do |db|
 end
 ```
 
-#### Cloud Storage Credentials
+### Local Disk Caches
+
+Both caches work with writers and readers, and leave object storage authoritative:
+
+| Resource | Stores locally | Disk limit | Use it when |
+| --- | --- | --- | --- |
+| `HybridCache` | Recently read SST blocks and metadata | `disk_capacity:` | The working set is smaller than the database |
+| `ObjectStoreMirror` | Whole compacted SSTs referenced by manifests and checkpoints | No size limit | The whole database fits locally |
+
+To share a bounded hybrid cache between a writer and its readers:
+
+```ruby
+cache = SlateDb::HybridCache.new(
+  directory: "/var/cache/slatedb/mydb-blocks",
+  memory_capacity: 64 * 1024 * 1024,
+  disk_capacity: 1024 * 1024 * 1024
+)
+
+begin
+  SlateDb::Database.open("mydb", url: "s3://bucket/path", cache: cache) do |db|
+    db.put("key", "value")
+    db.flush(flush_type: :memtable)
+    SlateDb::Reader.open("mydb", url: "s3://bucket/path", cache: cache) do |reader|
+      reader.get("key")
+    end
+  end
+  cache.flush
+ensure
+  cache.close
+end
+```
+
+Capacities are bytes; the defaults are 64 MiB memory and 1 GiB disk. Memory
+capacity must be positive and disk capacity must be at least 1 MiB. Foyer can
+round the disk allocation and uses additional metadata. A cache is disposable,
+not a backup. Keep its directory dedicated to one logical database and store;
+reuse that directory to recover warm entries after a clean restart.
+
+Point reads populate blocks by default. Scans do not unless `cache_blocks: true`
+is supplied. `cache.flush` moves cached memory entries to disk and waits for the
+cache's disk work; it does not make database writes durable. `cache.close` flushes
+and closes the cache and is idempotent. Close all databases, readers, snapshots,
+transactions, and iterators using it first. Closing one database or reader does
+not close the shared cache. Opening with a closed cache, or calling its `flush`,
+raises `SlateDb::ClosedError`. Keep the cache object until you close it explicitly.
+
+To mirror whole SSTs instead:
+
+```ruby
+mirror = SlateDb::ObjectStoreMirror.new(
+  url: "s3://bucket/path",
+  directory: "/var/cache/slatedb/mydb-mirror",
+  download_concurrency: 8,
+  max_retries: 3
+)
+
+SlateDb::Database.open("mydb", mirror: mirror) do |db|
+  db.put("key", "value")
+end
+SlateDb::Reader.open("mydb", mirror: mirror, follow_latest: true) do |reader|
+  reader.get("key")
+end
+```
+
+Use one mirror per logical database and reuse that object across its handles.
+`mirror:` and `url:` are mutually exclusive. The mirror downloads required SSTs
+before returning a manifest, mirrors new compacted SST writes, and removes local
+copies no longer needed by the latest manifest or its checkpoints. WAL files and
+manifests still require object storage, so this is not an offline database.
+`download_concurrency:` must be positive and defaults to 8. `max_retries:` accepts
+0 through 4,294,967,295; its default, `nil`, retries transient downloads and remote
+scans indefinitely. HTTP retries remain separate. The native policy refetches
+local SSTs when SlateDB detects failed local reads or corrupt contents.
+
+Each mirror locks its directory exclusively. It has no `close` method: the lock
+remains until the mirror and every native handle using it have been released by
+Ruby's garbage collector. Closing a database alone does not release those Ruby
+objects. Do not open separate mirrors for the same directory. Local storage must
+fit the whole database, including checkpoint-retained SSTs. Give a clone its own
+mirror; clone creation is not exposed by these bindings.
+
+You may pass both `mirror:` and `cache:` to use a block cache above the mirror.
+Neither resource provides encryption for local files. Protect the directories
+with filesystem permissions and encryption as required. Do not share directories
+across processes or reuse a legacy `cache_root:` directory.
+
+### Writer Epochs
+
+Without an explicit claim, opening a writer increments the stored epoch and
+fences older writers. Conditional claims support coordinated handoffs:
+
+```ruby
+SlateDb::Database.open("mydb", url: "s3://bucket/path",
+                              expected_writer_epoch: 7) do |db|
+  db.writer_epoch # => 8
+end
+
+# An external coordinator can instead supply a token greater than the stored epoch.
+SlateDb::Database.open("mydb", url: "s3://bucket/path", writer_epoch: 12) do |db|
+  db.writer_epoch # => 12
+end
+```
+
+`expected_writer_epoch: n` succeeds only when the stored epoch equals n, then
+claims n + 1. A new database starts at epoch 0. `writer_epoch: n` claims n only
+when n exceeds the stored epoch. The two keywords cannot be combined. A mismatch
+raises `SlateDb::ClosedError` without fencing the existing writer. A successful
+claim fences older writers; their durable writes then fail with `ClosedError`.
+An open may fail after claiming an epoch, so check persisted state before retrying.
+
+`Database#writer_epoch` reads this handle's current manifest snapshot, including
+after close; it is not a live ownership check. Explicit claims must leave room
+for another writer: `writer_epoch:` accepts 1 through 18,446,744,073,709,551,614,
+and `expected_writer_epoch:` accepts 0 through 18,446,744,073,709,551,613.
+Invalid claims raise `SlateDb::InvalidArgumentError` before opening; numbers that
+cannot fit an unsigned 64-bit integer raise `RangeError` during conversion.
+
+### Cloud Storage Credentials
 
 SlateDB uses the [object_store](https://docs.rs/object_store) crate, which automatically discovers credentials from standard environment variables and configuration files:
 
@@ -622,13 +798,9 @@ SlateDb::Reader.open("/tmp/mydb",
   reader.get("key")
 end
 
-# Enable the reader's on-disk cache and cap its open file handles
-# (max_open_file_handles, added in SlateDB 0.13.0, only takes effect when
-# cache_root is set, since that is what enables the cached object store).
-SlateDb::Reader.open("/tmp/mydb",
-                     url: "s3://bucket/path",
-                     cache_root: "/var/cache/slatedb",
-                     max_open_file_handles: 256) do |reader|
+# Explicitly catch up with durable writes without waiting for the next poll.
+SlateDb::Reader.open("/tmp/mydb", url: "s3://bucket/path") do |reader|
+  reader.refresh
   reader.get("key")
 end
 ```
@@ -637,9 +809,16 @@ When the writer uses `merge_operator: :concat`, pass the same operator to
 `Reader.open` so WAL replay and reads apply the correct merge rule. Unknown
 operator names now raise `SlateDb::InvalidArgumentError` instead of being ignored.
 
-The `cache_root` and `max_open_file_handles` keywords still work, but SlateDB
-0.18.1 deprecates this legacy disk cache in favor of its separate mirror crate or
-tiered block cache. Those replacement APIs are not yet exposed here.
+`refresh` makes one attempt. A failed refresh leaves the reader open at its
+last state, and background polls continue. If WAL garbage collection races with
+refresh but a newer manifest covers the writes, it raises
+`SlateDb::UnavailableError`; call `refresh` again. It raises `SlateDb::DataError`
+if a missing WAL file has no replacement. Opening a reader replays WAL data on
+a best-effort basis; call `refresh` after opening when you need all durable writes.
+
+Reader disk-cache keywords were removed in 0.19.0. The default in-memory block
+cache and read-level `cache_blocks:` option remain available. Use `cache:` or
+`mirror:` for the [new disk caches](#local-disk-caches).
 
 ### Admin Operations
 
@@ -647,6 +826,10 @@ Administrative operations for database management:
 
 ```ruby
 admin = SlateDb::Admin.new("/tmp/mydb", url: "s3://bucket/path")
+
+# Limit wrapper retries for transient storage errors (SlateDB >= 0.19.0).
+admin = SlateDb::Admin.new("/tmp/mydb", url: "s3://bucket/path",
+                          object_store_max_retries: 3)
 
 # Manifests
 json = admin.read_manifest           # Latest manifest as JSON
@@ -679,6 +862,11 @@ SlateDB database (no manifest and no in-progress deletion marker) is refused, so
 a mistyped path cannot wipe an unrelated directory. For a cloned database, any
 checkpoints it pinned in parent databases are stripped before its own objects
 are removed.
+
+`object_store_max_retries` accepts integers from 0 through 4,294,967,295.
+It limits retries for direct admin storage operations, such as manifest and
+checkpoint requests. It does not change `run_gc` retry settings, set a total
+timeout, or change the storage client's HTTP retries.
 
 ### Flushing
 

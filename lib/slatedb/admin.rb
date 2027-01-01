@@ -7,14 +7,17 @@ module SlateDb
       #
       # @param path [String] Database path
       # @param url [String, nil] Optional object store URL
+      # @param object_store_max_retries [Integer, nil] Wrapper retries after transient
+      #   storage errors, in addition to HTTP client retries. Nil retries indefinitely;
+      #   zero disables wrapper retries. Range: 0..4_294_967_295.
       # @return [Admin] The admin handle
       #
       # @example
       #   admin = SlateDb::Admin.new("/tmp/mydb")
       #   checkpoints = admin.list_checkpoints
       #
-      def new(path, url: nil)
-        _new(path, url)
+      def new(path, url: nil, object_store_max_retries: nil)
+        _new(path, url, object_store_max_retries)
       end
     end
 

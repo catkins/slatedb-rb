@@ -17,6 +17,20 @@ RSpec.describe SlateDb::Admin do
       admin = SlateDb::Admin.new(db_path)
       expect(admin).to be_a(SlateDb::Admin)
     end
+
+    it "accepts bounded retry limits, including zero" do
+      [0, 2, 4_294_967_295].each do |limit|
+        admin = SlateDb::Admin.new(db_path, object_store_max_retries: limit)
+        expect(JSON.parse(admin.list_manifests)).to eq([])
+      end
+    end
+
+    it "rejects retry limits outside the unsigned 32-bit range" do
+      [-1, 4_294_967_296].each do |limit|
+        expect { SlateDb::Admin.new(db_path, object_store_max_retries: limit) }
+          .to raise_error(RangeError)
+      end
+    end
   end
 
   describe "#read_manifest" do

@@ -30,8 +30,6 @@ RSpec.describe SlateDb::Reader do
         Dir.mktmpdir("slatedb-reader-test") do |dir|
           @dir = dir
           @url = "file://#{dir}/store"
-          @cache_root = File.join(dir, "cache")
-          FileUtils.mkdir_p(@cache_root)
           @path = "reader_db_#{SecureRandom.hex(8)}"
           example.run
         end
@@ -47,6 +45,37 @@ RSpec.describe SlateDb::Reader do
       it "reads data written by a Database" do
         SlateDb::Reader.open(@path, url: @url) do |reader|
           expect(reader.get("key")).to eq("value")
+        end
+      end
+
+      [false, true].each do |follow_latest|
+        it "refreshes durable WAL writes with follow_latest: #{follow_latest}" do
+          SlateDb::Database.open(@path, url: @url) do |db|
+            SlateDb::Reader.open(@path, url: @url, follow_latest: follow_latest,
+                                        manifest_poll_interval: 60_000) do |reader|
+              reader.refresh
+              db.put("key", "refreshed")
+              db.put("new-key", "new-value")
+              db.flush(flush_type: :wal)
+
+              expect(reader.get("key")).to eq("value")
+              expect(reader.get("new-key")).to be_nil
+              expect(reader.refresh).to be_nil
+              expect(reader.get("key")).to eq("refreshed")
+              expect(reader.get("new-key")).to eq("new-value")
+
+              db.delete("key")
+              reader.refresh
+              expect(reader.get("key")).to be_nil
+            end
+          end
+        end
+      end
+
+      it "rejects refresh after the reader is closed" do
+        SlateDb::Reader.open(@path, url: @url) do |reader|
+          reader.close
+          expect { reader.refresh }.to raise_error(SlateDb::ClosedError)
         end
       end
 
@@ -128,6 +157,8 @@ RSpec.describe SlateDb::Reader do
         # Pinned to the checkpoint: sees the state captured at creation time.
         SlateDb::Reader.open(@path, url: @url, checkpoint_id: checkpoint[:id]) do |reader|
           expect(reader.get("key")).to eq("checkpointed")
+          expect { reader.refresh }.to raise_error(SlateDb::InvalidArgumentError, /pinned/)
+          expect(reader.get("key")).to eq("checkpointed")
         end
 
         # By contrast, the default (managed-checkpoint) reader follows the latest
@@ -151,22 +182,11 @@ RSpec.describe SlateDb::Reader do
         end.to raise_error(SlateDb::InvalidArgumentError, /invalid checkpoint_id/)
       end
 
-      it "accepts max_open_file_handles (SlateDB >= 0.13.0)" do
-        SlateDb::Reader.open(@path, url: @url, max_open_file_handles: 16) do |reader|
-          expect(reader.get("key")).to eq("value")
+      it "rejects removed disk-cache keywords instead of silently ignoring them" do
+        [{ cache_root: @dir }, { max_open_file_handles: 16 }].each do |opts|
+          expect { SlateDb::Reader.open(@path, url: @url, **opts) }
+            .to raise_error(ArgumentError, /unknown keyword/)
         end
-      end
-
-      it "populates the on-disk cache when cache_root is set" do
-        SlateDb::Reader.open(@path, url: @url, cache_root: @cache_root,
-                                    max_open_file_handles: 8) do |reader|
-          expect(reader.get("key")).to eq("value")
-        end
-
-        # Setting cache_root constructs the cached object store (the component
-        # that honours max_open_file_handles), which writes cache files locally.
-        cache_files = Dir.glob(File.join(@cache_root, "**", "*")).select { |f| File.file?(f) }
-        expect(cache_files).not_to be_empty
       end
     end
   end
